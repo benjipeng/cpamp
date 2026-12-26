@@ -126,3 +126,39 @@ func TestClaudeProgressOnlySnapshotsRetainIndependentBoundaryEvidence(t *testing
 		t.Fatalf("missing or conflated evidence: boundary=%+v progress=%+v", boundary, progress)
 	}
 }
+
+func TestListCandidatesRanksBeforeReadingPayload(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	db := st.SQLDB()
+	db.SetMaxOpenConns(1)
+	for i := range 10 {
+		seedLegacySnapshot(t, db, "account", "codex", "weekly", "weekly", "api_query", fmt.Sprint(i), 1000)
+	}
+	// A virtual payload makes loading either discarded row fail. All timestamps
+	// tie, so the eight highest IDs must win in descending order.
+	if _, err := db.Exec(`alter table account_quota_snapshots rename column description to original_description`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`create temp view account_quota_snapshots as
+		select s.*, case when source_observation_id in ('0', '1')
+			then json_extract('invalid', '$') else 'payload-' || source_observation_id end as description
+		from main.account_quota_snapshots s`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := st.QuotaSnapshots.ListCandidates(context.Background(), "account", "codex", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 8 {
+		t.Fatalf("got %d candidates, want 8", len(rows))
+	}
+	for i, row := range rows {
+		if want := fmt.Sprintf("payload-%d", 9-i); row.Description != want {
+			t.Fatalf("candidate %d description = %q, want %q", i, row.Description, want)
+		}
+	}
+}
